@@ -77,7 +77,7 @@ export function ChallengesGoalsModal({
       role="dialog"
       aria-modal="true"
       aria-label="Challenges and Goals"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-[2px] p-3 sm:p-5"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-3 sm:p-5"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -146,7 +146,7 @@ export function ChallengesGoalsModal({
         </div>
 
         {/* Scrollable Content */}
-        <div className="flex-1 overflow-y-auto overscroll-contain px-5 py-3">
+        <div className="flex-1 overflow-y-auto overscroll-contain touch-pan-y px-5 py-3">
           {tab === "challenges" ? (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {/* Classic Endless */}

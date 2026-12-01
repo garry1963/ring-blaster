@@ -83,9 +83,23 @@ interface FloatingText {
   vy: number;
 }
 
+interface PopAnim {
+  cell: number;
+  size: RingSize;
+  elapsed: number;
+  duration: number;
+}
+
 interface ActiveDragPayload {
   kind: "piece" | "bonus";
   itemId?: BonusItemId;
+}
+
+interface RingSpriteAtlas {
+  dpr: number;
+  spriteSize: number;
+  rings: HTMLCanvasElement[][]; // [colorIdx][sizeIdx]
+  prism: HTMLCanvasElement;
 }
 
 const RING_PALETTE: {
@@ -274,7 +288,7 @@ function getBonusTargets(
 }
 
 /**
- * Draw a glossy 3D torus ring on a 2D canvas context
+ * Draw a glossy 3D torus ring onto a canvas context (used to bake sprites and static previews)
  */
 function drawGlossyRing(
   ctx: CanvasRenderingContext2D,
@@ -359,7 +373,64 @@ function drawPrismRing(
   ctx.restore();
 }
 
-function PiecePreviewCanvas({
+function buildRingSpriteAtlas(dpr: number, cellDim: number): RingSpriteAtlas {
+  const spriteSize = Math.ceil(cellDim);
+  const half = spriteSize / 2;
+  const radii = [cellDim * 0.36, cellDim * 0.24, cellDim * 0.125];
+  const widths = [cellDim * 0.115, cellDim * 0.105, cellDim * 0.09];
+  const pxSize = Math.round(spriteSize * dpr);
+
+  const rings: HTMLCanvasElement[][] = [];
+  for (let c = 0; c < 6; c++) {
+    const sizeList: HTMLCanvasElement[] = [];
+    for (let s = 0; s < 3; s++) {
+      const off = document.createElement("canvas");
+      off.width = pxSize;
+      off.height = pxSize;
+      const octx = off.getContext("2d");
+      if (octx) {
+        octx.scale(dpr, dpr);
+        drawGlossyRing(octx, half, half, radii[s], widths[s], c as RingColor, 1);
+      }
+      sizeList.push(off);
+    }
+    rings.push(sizeList);
+  }
+
+  const prism = document.createElement("canvas");
+  prism.width = pxSize;
+  prism.height = pxSize;
+  const pctx = prism.getContext("2d");
+  if (pctx) {
+    pctx.scale(dpr, dpr);
+    drawPrismRing(pctx, half, half, radii[0], widths[0], 1);
+  }
+
+  return { dpr, spriteSize, rings, prism };
+}
+
+function drawCachedSprite(
+  ctx: CanvasRenderingContext2D,
+  sprite: HTMLCanvasElement,
+  spriteSize: number,
+  cx: number,
+  cy: number,
+  alpha = 1,
+  scale = 1
+) {
+  const drawSize = spriteSize * scale;
+  const half = drawSize / 2;
+  if (alpha < 0.999) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.drawImage(sprite, cx - half, cy - half, drawSize, drawSize);
+    ctx.restore();
+  } else {
+    ctx.drawImage(sprite, cx - half, cy - half, drawSize, drawSize);
+  }
+}
+
+const PiecePreviewCanvas = React.memo(function PiecePreviewCanvas({
   piece,
   sizePx = 76,
 }: {
@@ -371,13 +442,17 @@ function PiecePreviewCanvas({
   useEffect(() => {
     const canvas = ref.current;
     if (!canvas) return;
-    const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.round(sizePx * dpr);
-    canvas.height = Math.round(sizePx * dpr);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetPx = Math.round(sizePx * dpr);
+    if (canvas.width !== targetPx || canvas.height !== targetPx) {
+      canvas.width = targetPx;
+      canvas.height = targetPx;
+    }
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    ctx.scale(dpr, dpr);
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, sizePx, sizePx);
 
     const cx = sizePx / 2;
@@ -389,6 +464,7 @@ function PiecePreviewCanvas({
     for (const r of sorted) {
       drawGlossyRing(ctx, cx, cy, radii[r.size], widths[r.size], r.color, 1);
     }
+    ctx.restore();
   }, [piece, sizePx]);
 
   return (
@@ -398,7 +474,7 @@ function PiecePreviewCanvas({
       className="pointer-events-none block"
     />
   );
-}
+});
 
 export function RingBlastGame() {
   const boardCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -432,14 +508,11 @@ export function RingBlastGame() {
   const [armedBonus, setArmedBonus] = useState<BonusItemId | null>(null);
   const [rewardToast, setRewardToast] = useState<{ title: string; subtitle: string } | null>(null);
 
-  const [dragState, setDragState] = useState<{
+  const [dragUI, setDragUI] = useState<{
     active: boolean;
     kind: "piece" | "bonus";
     itemId?: BonusItemId;
-    x: number;
-    y: number;
-    hoverCell: number | null;
-  }>({ active: false, kind: "piece", x: 0, y: 0, hoverCell: null });
+  }>({ active: false, kind: "piece" });
 
   const modeRef = useRef<GameMode>("classic");
   const rngRef = useRef<() => number>(Math.random);
@@ -457,6 +530,13 @@ export function RingBlastGame() {
   const particlesRef = useRef<Particle[]>([]);
   const shockwavesRef = useRef<Shockwave[]>([]);
   const floatingTextsRef = useRef<FloatingText[]>([]);
+  const popAnimsRef = useRef<PopAnim[]>([]);
+  const spriteAtlasRef = useRef<RingSpriteAtlas | null>(null);
+  const boardRectRef = useRef<DOMRect | null>(null);
+  const dragOverlayRef = useRef<HTMLDivElement | null>(null);
+  const dragPosRef = useRef<{ x: number; y: number }>({ x: -9999, y: -9999 });
+  const requestRedrawRef = useRef<() => void>(() => {});
+
   const hoverCellRef = useRef<number | null>(null);
   const dragActiveRef = useRef(false);
   const activePointerIdRef = useRef<number | null>(null);
@@ -605,7 +685,7 @@ export function RingBlastGame() {
 
         for (let p = 0; p < 10; p++) {
           const ang = (Math.PI * 2 * p) / 10 + Math.random() * 0.35;
-          const spd = 1.8 + Math.random() * 3.1;
+          const spd = 110 + Math.random() * 185;
           particlesRef.current.push({
             x: cx + Math.cos(ang) * baseR * 0.75,
             y: cy + Math.sin(ang) * baseR * 0.75,
@@ -614,10 +694,11 @@ export function RingBlastGame() {
             radius: 3 + Math.random() * 3,
             color: pal.main,
             alpha: 1,
-            decay: 0.025 + Math.random() * 0.015,
+            decay: 1.5 + Math.random() * 0.9,
           });
         }
       }
+      requestRedrawRef.current();
     },
     []
   );
@@ -866,7 +947,7 @@ export function RingBlastGame() {
         text: `+${blastPoints}`,
         color: "#FFE57A",
         alpha: 1,
-        vy: -1.15,
+        vy: -68,
       });
 
       playSound("blast", 3);
@@ -887,6 +968,7 @@ export function RingBlastGame() {
       armedBonusRef.current = null;
       setArmedBonus(null);
       hoverCellRef.current = null;
+      requestRedrawRef.current();
 
       checkGameState(board, nextPieceRef.current, swapsRef.current);
       return true;
@@ -908,6 +990,12 @@ export function RingBlastGame() {
 
       for (const r of piece.rings) {
         cell.rings[r.size] = r.color;
+        popAnimsRef.current.push({
+          cell: cellIndex,
+          size: r.size,
+          elapsed: 0,
+          duration: 0.16,
+        });
       }
 
       const canvasSize = 390;
@@ -927,7 +1015,7 @@ export function RingBlastGame() {
           text: activeCombo > 1 ? `+${blastPoints} (${activeCombo}x!)` : `+${blastPoints}`,
           color: "#FFF49A",
           alpha: 1,
-          vy: -1.1,
+          vy: -66,
         });
         playSound("blast", activeCombo);
         comboRef.current = Math.min(activeCombo + 1, 8);
@@ -955,6 +1043,7 @@ export function RingBlastGame() {
       selectedPieceRef.current = false;
       setSelectedPiece(false);
       hoverCellRef.current = null;
+      requestRedrawRef.current();
 
       checkGameState(board, upcoming, swapsRef.current);
       return true;
@@ -977,6 +1066,7 @@ export function RingBlastGame() {
     const fresh = generateRingPiece(scoreRef.current, rngRef.current);
     nextPieceRef.current = fresh;
     setNextPiece(fresh);
+    requestRedrawRef.current();
     checkGameState(boardRef.current, fresh, nextSwaps);
   };
 
@@ -996,6 +1086,7 @@ export function RingBlastGame() {
     particlesRef.current = [];
     shockwavesRef.current = [];
     floatingTextsRef.current = [];
+    popAnimsRef.current = [];
     scoreRef.current = 0;
     runClearedRef.current = 0;
     swapsRef.current = SWAP_MAX;
@@ -1003,6 +1094,8 @@ export function RingBlastGame() {
     comboRef.current = 1;
     challengeWonRef.current = false;
     dragActiveRef.current = false;
+    activePointerIdRef.current = null;
+    dragLiftRef.current = 0;
     dragStartRef.current = null;
     selectedPieceRef.current = false;
     armedBonusRef.current = null;
@@ -1022,10 +1115,11 @@ export function RingBlastGame() {
     setNextPiece(fresh);
     setSelectedPiece(false);
     setArmedBonus(null);
-    setDragState({ active: false, kind: "piece", x: 0, y: 0, hoverCell: null });
+    setDragUI({ active: false, kind: "piece" });
     setStatusHint("Drag rings onto the board");
     setShowHowToPlay(false);
     setPhase("PLAYING");
+    requestRedrawRef.current();
   }, []);
 
   const handleRestart = () => {
@@ -1051,11 +1145,20 @@ export function RingBlastGame() {
     return () => window.clearInterval(id);
   }, [mode, phase, playSound]);
 
-  // Hit-test pointer position against the 3x3 board rectangle
-  const getBoardCellAtClientPoint = useCallback((clientX: number, clientY: number): number | null => {
+  const refreshBoardRect = useCallback(() => {
     const el = boardBoxRef.current;
-    if (!el) return null;
-    const rect = el.getBoundingClientRect();
+    boardRectRef.current = el ? el.getBoundingClientRect() : null;
+  }, []);
+
+  // Hit-test pointer position against cached board rectangle (zero layout thrash during drag)
+  const getBoardCellAtClientPoint = useCallback((clientX: number, clientY: number): number | null => {
+    let rect = boardRectRef.current;
+    if (!rect) {
+      const el = boardBoxRef.current;
+      if (!el) return null;
+      rect = el.getBoundingClientRect();
+      boardRectRef.current = rect;
+    }
     if (
       clientX < rect.left ||
       clientX > rect.right ||
@@ -1069,6 +1172,16 @@ export function RingBlastGame() {
     return row * 3 + col;
   }, []);
 
+  useEffect(() => {
+    refreshBoardRect();
+    window.addEventListener("resize", refreshBoardRect, { passive: true });
+    window.addEventListener("orientationchange", refreshBoardRect, { passive: true });
+    return () => {
+      window.removeEventListener("resize", refreshBoardRect);
+      window.removeEventListener("orientationchange", refreshBoardRect);
+    };
+  }, [refreshBoardRect]);
+
   const attemptPlaceRef = useRef(attemptPlaceOnCell);
   useEffect(() => {
     attemptPlaceRef.current = attemptPlaceOnCell;
@@ -1079,22 +1192,31 @@ export function RingBlastGame() {
     attemptBonusRef.current = attemptUseBonusOnCell;
   }, [attemptUseBonusOnCell]);
 
-  // Persistent window drag listeners (filtered by active pointerId for tablet multi-touch safety)
+  // Apply initial GPU transform as soon as floating drag overlay mounts
+  useEffect(() => {
+    if (dragUI.active && dragOverlayRef.current) {
+      const { x, y } = dragPosRef.current;
+      dragOverlayRef.current.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%) scale(1.18)`;
+    }
+  }, [dragUI.active]);
+
+  // Persistent window drag listeners: ZERO React re-renders during finger drag
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
       if (!dragActiveRef.current) return;
       if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return;
       const liftedY = e.clientY - dragLiftRef.current;
+      dragPosRef.current = { x: e.clientX, y: liftedY };
+
+      if (dragOverlayRef.current) {
+        dragOverlayRef.current.style.transform = `translate3d(${e.clientX}px, ${liftedY}px, 0) translate(-50%, -50%) scale(1.18)`;
+      }
+
       const cell = getBoardCellAtClientPoint(e.clientX, liftedY);
-      hoverCellRef.current = cell;
-      setDragState({
-        active: true,
-        kind: dragPayloadRef.current.kind,
-        itemId: dragPayloadRef.current.itemId,
-        x: e.clientX,
-        y: liftedY,
-        hoverCell: cell,
-      });
+      if (hoverCellRef.current !== cell) {
+        hoverCellRef.current = cell;
+        requestRedrawRef.current();
+      }
     };
 
     const onUp = (e: PointerEvent) => {
@@ -1108,10 +1230,11 @@ export function RingBlastGame() {
       dragStartRef.current = null;
       const payload = dragPayloadRef.current;
       const cell = getBoardCellAtClientPoint(e.clientX, e.clientY - lift);
-      setDragState({ active: false, kind: "piece", x: 0, y: 0, hoverCell: null });
+      setDragUI({ active: false, kind: "piece" });
 
       if (cell !== null) {
         hoverCellRef.current = null;
+        requestRedrawRef.current();
         if (payload.kind === "bonus" && payload.itemId) {
           attemptBonusRef.current(payload.itemId, cell);
         } else {
@@ -1152,6 +1275,7 @@ export function RingBlastGame() {
         hoverCellRef.current = null;
         setStatusHint("Drag rings onto the board");
       }
+      requestRedrawRef.current();
     };
 
     const onCancel = (e?: Event) => {
@@ -1169,10 +1293,11 @@ export function RingBlastGame() {
       dragLiftRef.current = 0;
       dragStartRef.current = null;
       hoverCellRef.current = null;
-      setDragState({ active: false, kind: "piece", x: 0, y: 0, hoverCell: null });
+      setDragUI({ active: false, kind: "piece" });
+      requestRedrawRef.current();
     };
 
-    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointermove", onMove, { passive: true });
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onCancel);
     window.addEventListener("blur", onCancel);
@@ -1199,6 +1324,7 @@ export function RingBlastGame() {
           setArmedBonus(null);
           setSelectedPiece(false);
           setStatusHint("Drag rings onto the board");
+          requestRedrawRef.current();
           return;
         }
       }
@@ -1214,27 +1340,36 @@ export function RingBlastGame() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [challengesOpen]);
 
-  // High-DPI 60fps Canvas Loop for the 3x3 Board
+  // On-demand, delta-time normalized, sprite-cached Canvas Renderer (60/90/120Hz ready)
   useEffect(() => {
-    let raf = 0;
+    let rafId = 0;
+    let lastTs = 0;
     const virtualSize = 390;
     const cellDim = virtualSize / 3;
     const radii = [cellDim * 0.36, cellDim * 0.24, cellDim * 0.125];
-    const widths = [cellDim * 0.115, cellDim * 0.105, cellDim * 0.09];
 
-    const render = () => {
+    const renderFrame = (now: number) => {
+      rafId = 0;
+      const dt = lastTs === 0 ? 1 / 60 : Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
+      lastTs = now;
+
       const canvas = boardCanvasRef.current;
       if (canvas) {
-        const dpr = window.devicePixelRatio || 1;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const targetPx = Math.round(virtualSize * dpr);
         if (canvas.width !== targetPx || canvas.height !== targetPx) {
           canvas.width = targetPx;
           canvas.height = targetPx;
         }
+        if (!spriteAtlasRef.current || spriteAtlasRef.current.dpr !== dpr) {
+          spriteAtlasRef.current = buildRingSpriteAtlas(dpr, cellDim);
+        }
+
         const ctx = canvas.getContext("2d");
-        if (ctx) {
+        const atlas = spriteAtlasRef.current;
+        if (ctx && atlas) {
           ctx.save();
-          ctx.scale(dpr, dpr);
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
           ctx.clearRect(0, 0, virtualSize, virtualSize);
 
           const board = boardRef.current;
@@ -1263,7 +1398,7 @@ export function RingBlastGame() {
             ctx.stroke();
           }
 
-          // 2. Hover highlight & ghost placement preview (only when dragging or armed/selected)
+          // 2. Hover highlight & ghost placement preview
           let magnetTargetKeys: Set<string> | null = null;
           if (hoverCell !== null && phase === "PLAYING") {
             if (activeBonusId) {
@@ -1282,13 +1417,14 @@ export function RingBlastGame() {
               if (activeBonusId === "prism") {
                 const r = Math.floor(hoverCell / 3);
                 const c = hoverCell % 3;
-                drawPrismRing(
+                drawCachedSprite(
                   ctx,
+                  atlas.prism,
+                  atlas.spriteSize,
                   (c + 0.5) * cellDim,
                   (r + 0.5) * cellDim,
-                  radii[0],
-                  widths[0],
-                  info.valid ? 0.88 : 0.35
+                  info.valid ? 0.88 : 0.35,
+                  1
                 );
               }
             } else if (draggingPiece || selectedPieceRef.current) {
@@ -1305,13 +1441,38 @@ export function RingBlastGame() {
                 const cx = x0 + cellDim / 2;
                 const cy = y0 + cellDim / 2;
                 for (const r of activePiece.rings) {
-                  drawGlossyRing(ctx, cx, cy, radii[r.size], widths[r.size], r.color, 0.45);
+                  drawCachedSprite(
+                    ctx,
+                    atlas.rings[r.color][r.size],
+                    atlas.spriteSize,
+                    cx,
+                    cy,
+                    0.46,
+                    1
+                  );
                 }
               }
             }
           }
 
-          // 3. Placed concentric rings
+          // Advance ring pop-in spring animations
+          const popAnims = popAnimsRef.current;
+          const popScaleMap = new Map<string, number>();
+          for (let i = popAnims.length - 1; i >= 0; i--) {
+            const anim = popAnims[i];
+            anim.elapsed += dt;
+            if (anim.elapsed >= anim.duration) {
+              popAnims.splice(i, 1);
+              continue;
+            }
+            const t = anim.elapsed / anim.duration;
+            // Smooth snappy overshoot curve (0.72 -> 1.08 -> 1.0)
+            const inv = 1 - t;
+            const scale = 1 - 0.28 * inv * inv + Math.sin(t * Math.PI) * 0.08;
+            popScaleMap.set(`${anim.cell}-${anim.size}`, scale);
+          }
+
+          // 3. Placed concentric rings (hardware-accelerated drawImage sprites)
           for (let i = 0; i < 9; i++) {
             const row = Math.floor(i / 3);
             const col = i % 3;
@@ -1321,7 +1482,16 @@ export function RingBlastGame() {
             ([0, 1, 2] as RingSize[]).forEach((sz) => {
               const colorIdx = board[i].rings[sz];
               if (colorIdx !== null) {
-                drawGlossyRing(ctx, cx, cy, radii[sz], widths[sz], colorIdx, 1);
+                const scale = popScaleMap.get(`${i}-${sz}`) ?? 1;
+                drawCachedSprite(
+                  ctx,
+                  atlas.rings[colorIdx][sz],
+                  atlas.spriteSize,
+                  cx,
+                  cy,
+                  1,
+                  scale
+                );
                 if (magnetTargetKeys && magnetTargetKeys.has(`${i}-${sz}`)) {
                   ctx.save();
                   ctx.strokeStyle = "#FFFFFF";
@@ -1335,12 +1505,12 @@ export function RingBlastGame() {
             });
           }
 
-          // 4. Shockwaves
+          // 4. Shockwaves (delta-time normalized)
           const shockwaves = shockwavesRef.current;
           for (let i = shockwaves.length - 1; i >= 0; i--) {
             const sw = shockwaves[i];
-            sw.radius += 2.6;
-            sw.alpha -= 0.04;
+            sw.radius += 156 * dt;
+            sw.alpha -= 2.4 * dt;
             if (sw.alpha <= 0 || sw.radius >= sw.maxRadius) {
               shockwaves.splice(i, 1);
               continue;
@@ -1355,15 +1525,16 @@ export function RingBlastGame() {
             ctx.restore();
           }
 
-          // 5. Particles
+          // 5. Particles (delta-time normalized)
           const particles = particlesRef.current;
+          const damping = Math.pow(0.045, dt);
           for (let i = particles.length - 1; i >= 0; i--) {
             const p = particles[i];
-            p.x += p.vx;
-            p.y += p.vy;
-            p.vx *= 0.95;
-            p.vy *= 0.95;
-            p.alpha -= p.decay;
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            p.vx *= damping;
+            p.vy *= damping;
+            p.alpha -= p.decay * dt;
             if (p.alpha <= 0) {
               particles.splice(i, 1);
               continue;
@@ -1377,12 +1548,12 @@ export function RingBlastGame() {
             ctx.restore();
           }
 
-          // 6. Floating score text
+          // 6. Floating score text (delta-time normalized)
           const floats = floatingTextsRef.current;
           for (let i = floats.length - 1; i >= 0; i--) {
             const ft = floats[i];
-            ft.y += ft.vy;
-            ft.alpha -= 0.02;
+            ft.y += ft.vy * dt;
+            ft.alpha -= 1.2 * dt;
             if (ft.alpha <= 0) {
               floats.splice(i, 1);
               continue;
@@ -1402,30 +1573,61 @@ export function RingBlastGame() {
           ctx.restore();
         }
       }
-      raf = requestAnimationFrame(render);
+
+      const hasActiveAnims =
+        popAnimsRef.current.length > 0 ||
+        shockwavesRef.current.length > 0 ||
+        particlesRef.current.length > 0 ||
+        floatingTextsRef.current.length > 0;
+
+      if (hasActiveAnims) {
+        rafId = requestAnimationFrame(renderFrame);
+      } else {
+        lastTs = 0;
+      }
     };
 
-    raf = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(raf);
+    const scheduleRedraw = () => {
+      if (rafId === 0) {
+        rafId = requestAnimationFrame(renderFrame);
+      }
+    };
+
+    requestRedrawRef.current = scheduleRedraw;
+    scheduleRedraw();
+
+    return () => {
+      if (rafId !== 0) cancelAnimationFrame(rafId);
+      requestRedrawRef.current = () => {};
+    };
   }, [phase]);
 
   const handleBoardPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (phase !== "PLAYING" || dragActiveRef.current) return;
     if (!selectedPieceRef.current && !armedBonusRef.current) {
-      hoverCellRef.current = null;
+      if (hoverCellRef.current !== null) {
+        hoverCellRef.current = null;
+        requestRedrawRef.current();
+      }
       return;
     }
-    hoverCellRef.current = getBoardCellAtClientPoint(e.clientX, e.clientY);
+    const cell = getBoardCellAtClientPoint(e.clientX, e.clientY);
+    if (hoverCellRef.current !== cell) {
+      hoverCellRef.current = cell;
+      requestRedrawRef.current();
+    }
   };
 
   const handleBoardPointerLeave = () => {
-    if (!dragActiveRef.current) {
+    if (!dragActiveRef.current && hoverCellRef.current !== null) {
       hoverCellRef.current = null;
+      requestRedrawRef.current();
     }
   };
 
   const handleBoardClick = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (phase !== "PLAYING" || dragActiveRef.current) return;
+    refreshBoardRect();
     const cell = getBoardCellAtClientPoint(e.clientX, e.clientY);
     if (cell === null) return;
 
@@ -1441,6 +1643,7 @@ export function RingBlastGame() {
   const startDraggingPiece = (e: React.PointerEvent<HTMLDivElement>) => {
     if (phase !== "PLAYING" || dragActiveRef.current) return;
     e.preventDefault();
+    refreshBoardRect();
     try {
       e.currentTarget.setPointerCapture?.(e.pointerId);
     } catch {
@@ -1453,20 +1656,17 @@ export function RingBlastGame() {
     dragPayloadRef.current = { kind: "piece" };
     dragStartRef.current = { x: e.clientX, y: e.clientY };
     const liftedY = e.clientY - lift;
+    dragPosRef.current = { x: e.clientX, y: liftedY };
     const cell = getBoardCellAtClientPoint(e.clientX, liftedY);
     hoverCellRef.current = cell;
-    setDragState({
-      active: true,
-      kind: "piece",
-      x: e.clientX,
-      y: liftedY,
-      hoverCell: cell,
-    });
+    setDragUI({ active: true, kind: "piece" });
+    requestRedrawRef.current();
   };
 
   const startDraggingBonus = (itemId: BonusItemId, e: React.PointerEvent<HTMLButtonElement>) => {
     if (phase !== "PLAYING" || progress.inventory[itemId] <= 0 || dragActiveRef.current) return;
     e.preventDefault();
+    refreshBoardRect();
     try {
       e.currentTarget.setPointerCapture?.(e.pointerId);
     } catch {
@@ -1479,16 +1679,11 @@ export function RingBlastGame() {
     dragPayloadRef.current = { kind: "bonus", itemId };
     dragStartRef.current = { x: e.clientX, y: e.clientY };
     const liftedY = e.clientY - lift;
+    dragPosRef.current = { x: e.clientX, y: liftedY };
     const cell = getBoardCellAtClientPoint(e.clientX, liftedY);
     hoverCellRef.current = cell;
-    setDragState({
-      active: true,
-      kind: "bonus",
-      itemId,
-      x: e.clientX,
-      y: liftedY,
-      hoverCell: cell,
-    });
+    setDragUI({ active: true, kind: "bonus", itemId });
+    requestRedrawRef.current();
   };
 
   const activeModeLabel = (() => {
@@ -1539,7 +1734,7 @@ export function RingBlastGame() {
               setChallengesTab("challenges");
               setChallengesOpen(true);
             }}
-            className="wood-plaque-dark min-h-[44px] sm:min-h-[48px] rounded-xl px-3.5 py-2 flex items-center gap-2 cursor-pointer hover:brightness-110 active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
+            className="wood-plaque-dark min-h-[44px] sm:min-h-[48px] rounded-xl px-3.5 py-2 flex items-center gap-2 cursor-pointer hover:brightness-110 active:scale-[0.98] transition-transform whitespace-nowrap shrink-0"
             title="Open Daily, Weekly, Timed Challenges and Goals"
           >
             <Trophy className="w-4 h-4 sm:w-5 sm:h-5 text-[#f5d380] shrink-0" />
@@ -1633,11 +1828,11 @@ export function RingBlastGame() {
         </div>
       )}
 
-      {/* Center: Recessed 3x3 Walnut Puzzle Board */}
+      {/* Center: Recessed 3x3 Walnut Puzzle Board (Sized for Tablet Portrait & Landscape) */}
       <section className="flex-1 flex flex-col items-center justify-center w-full min-h-0 my-1 z-10">
         <div
           ref={boardBoxRef}
-          className="wood-board-recessed rounded-lg overflow-hidden aspect-square w-[min(74vw,43dvh,420px)] sm:w-[min(56vw,47dvh,430px)] lg:w-[min(48vw,50dvh,440px)] relative"
+          className="wood-board-recessed rounded-lg overflow-hidden aspect-square w-[min(78vw,46dvh,430px)] sm:w-[min(60vw,50dvh,470px)] lg:w-[min(52vw,54dvh,500px)] relative"
         >
           <canvas
             ref={boardCanvasRef}
@@ -1668,7 +1863,7 @@ export function RingBlastGame() {
       </section>
 
       {/* Bottom Dock: Bonus Items Tray + Main Controls (SWAP | NEXT | Clear 15 rings) */}
-      <footer className="w-full max-w-[960px] flex flex-col md:flex-row items-center justify-center gap-2 md:gap-8 pb-0.5 shrink-0 z-10">
+      <footer className="w-full max-w-[980px] flex flex-col md:flex-row items-center justify-center gap-2 md:gap-8 pb-0.5 shrink-0 z-10">
         {/* Main Play Dock: SWAP | NEXT Pedestal | Clear 15 rings */}
         <div className="flex items-end justify-center gap-5 sm:gap-8">
           {/* SWAP Button */}
@@ -1714,7 +1909,7 @@ export function RingBlastGame() {
               />
               <div
                 className={`absolute -top-1 transition-transform duration-150 ${
-                  dragState.active && dragState.kind === "piece"
+                  dragUI.active && dragUI.kind === "piece"
                     ? "opacity-25 scale-90"
                     : selectedPiece
                       ? "-translate-y-1.5 scale-110 drop-shadow-[0_0_12px_rgba(255,226,130,0.85)]"
@@ -1768,7 +1963,7 @@ export function RingBlastGame() {
                 disabled={count <= 0 || phase !== "PLAYING"}
                 title={`${item.name}: ${item.description}`}
                 aria-label={`${item.name} (${count} available)`}
-                className={`relative min-h-[48px] min-w-[82px] sm:min-w-[92px] rounded-xl px-3 py-2 flex items-center justify-center gap-2 touch-none transition-all cursor-grab active:cursor-grabbing disabled:opacity-40 disabled:cursor-not-allowed ${
+                className={`relative min-h-[48px] min-w-[82px] sm:min-w-[92px] rounded-xl px-3 py-2 flex items-center justify-center gap-2 touch-none transition-transform cursor-grab active:cursor-grabbing disabled:opacity-40 disabled:cursor-not-allowed ${
                   isArmed
                     ? "bg-[#fff3dc]/20 ring-2 ring-[#ffe38e] scale-105"
                     : "bg-black/25 hover:bg-black/40 active:scale-95"
@@ -1792,23 +1987,22 @@ export function RingBlastGame() {
         </div>
       </footer>
 
-      {/* Floating Dragging Layer */}
-      {dragState.active && (
+      {/* GPU-Composited Floating Dragging Layer (translate3d updated without React re-renders) */}
+      {dragUI.active && (
         <div
-          className="fixed z-50 pointer-events-none"
+          ref={dragOverlayRef}
+          className="fixed left-0 top-0 z-50 pointer-events-none will-change-transform"
           style={{
-            left: dragState.x,
-            top: dragState.y,
-            transform: "translate(-50%, -50%) scale(1.18)",
+            transform: "translate3d(-9999px, -9999px, 0) translate(-50%, -50%) scale(1.18)",
           }}
         >
-          {dragState.kind === "piece" ? (
+          {dragUI.kind === "piece" ? (
             <PiecePreviewCanvas piece={nextPiece} sizePx={92} />
           ) : (
             <div className="wood-circle-btn w-12 h-12 rounded-full flex items-center justify-center shadow-2xl ring-2 ring-[#ffe38e]">
-              {dragState.itemId === "prism" && <Sparkles className="w-6 h-6 text-[#FFE57A]" />}
-              {dragState.itemId === "magnet" && <Magnet className="w-6 h-6 text-[#7CE0FF]" />}
-              {dragState.itemId === "hammer" && <Hammer className="w-6 h-6 text-[#FFAA66]" />}
+              {dragUI.itemId === "prism" && <Sparkles className="w-6 h-6 text-[#FFE57A]" />}
+              {dragUI.itemId === "magnet" && <Magnet className="w-6 h-6 text-[#7CE0FF]" />}
+              {dragUI.itemId === "hammer" && <Hammer className="w-6 h-6 text-[#FFAA66]" />}
             </div>
           )}
         </div>
@@ -1832,7 +2026,7 @@ export function RingBlastGame() {
           role="dialog"
           aria-modal="true"
           aria-label="Game Paused"
-          className="fixed inset-0 z-40 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4"
         >
           <div className="wood-plaque-dark rounded-3xl w-full max-w-sm p-6 text-center text-[#fff5e2]">
             <h2
@@ -1921,7 +2115,7 @@ export function RingBlastGame() {
           role="dialog"
           aria-modal="true"
           aria-label="Game Over"
-          className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 backdrop-blur-[2px] p-4"
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4"
         >
           <div className="wood-plaque-dark rounded-3xl w-full max-w-sm p-6 text-center text-[#fff5e2]">
             <div
